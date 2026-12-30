@@ -4,7 +4,7 @@
 //! (Div when a cell holds tags of its own), keeping the content, its order and everything inside
 //! the cells, and drops the Table attributes (summary, scope, spans) they no longer have (#4105).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pdfcraft_cos::{CosError, Dict, Document, ObjRef, Object};
 
@@ -52,17 +52,23 @@ impl Retag<'_> {
     }
 
     /// Whether children `k` include structure elements (indirect or direct, also in an indirect
-    /// array of children).
-    fn has_tags(&self, k: &Object, depth: usize) -> bool {
+    /// array of children); `seen` keeps an indirect array from being walked twice, so an array
+    /// that lists itself (or a shared one) costs one walk and not an exponential number.
+    fn has_tags(&self, k: &Object, depth: usize, seen: &mut HashSet<ObjRef>) -> bool {
         if depth > MAX_DEPTH {
             return false;
         }
         match k {
-            Object::Array(items) => items.iter().any(|i| self.has_tags(i, depth + 1)),
-            Object::Ref(r) => match &*self.doc.get(*r) {
-                Object::Dict(d) => d.contains(b"S"),
-                array @ Object::Array(_) => self.has_tags(array, depth + 1),
-                _ => false,
+            Object::Array(items) => items.iter().any(|i| self.has_tags(i, depth + 1, seen)),
+            Object::Ref(r) => {
+                if !seen.insert(*r) {
+                    return false;
+                }
+                match &*self.doc.get(*r) {
+                    Object::Dict(d) => d.contains(b"S"),
+                    array @ Object::Array(_) => self.has_tags(array, depth + 1, seen),
+                    _ => false,
+                }
             },
             Object::Dict(d) => d.contains(b"S"),
             _ => false,
@@ -78,7 +84,8 @@ impl Retag<'_> {
         let Some(ty) = self.standard(d) else { return Ok(None) };
         // As written: a single child is often a reference to it, which must stay one.
         let kids = d.get(b"K").cloned();
-        let has_tags = kids.as_ref().is_some_and(|k| self.has_tags(k, 0));
+        let mut seen = HashSet::new();
+        let has_tags = kids.as_ref().is_some_and(|k| self.has_tags(k, 0, &mut seen));
         let Some(block) = block_type(&ty, has_tags, root) else { return Ok(None) };
         let mut out = d.clone();
         out.set(b"S".to_vec(), Object::name(block));
@@ -93,21 +100,48 @@ impl Retag<'_> {
 
     /// Children `k` with direct table parts converted and indirect elements queued (references
     /// stay references; an indirect array of children is written out only when a direct table
-    /// part in it changed).
+    /// part in it changed). Each indirect array is converted once: `in_progress` breaks cycles
+    /// and `cache` holds what it became, so a shared array is never converted twice and every
+    /// reference to it sees the same converted children.
     fn convert_kids(&mut self, k: &Object, depth: usize) -> Result<Object, LayoutTableError> {
+        let mut in_progress = HashSet::new();
+        let mut cache = HashMap::new();
+        self.convert_kids_in(k, depth, &mut in_progress, &mut cache)
+    }
+
+    fn convert_kids_in(
+        &mut self,
+        k: &Object,
+        depth: usize,
+        in_progress: &mut HashSet<ObjRef>,
+        cache: &mut HashMap<ObjRef, Object>,
+    ) -> Result<Object, LayoutTableError> {
         if depth > MAX_DEPTH {
             return Err(LayoutTableError::TooLarge);
         }
         Ok(match k {
-            Object::Array(items) => Object::Array(items.iter().map(|i| self.convert_kids(i, depth)).collect::<Result<_, _>>()?),
+            Object::Array(items) => {
+                let converted = items.iter().map(|i| self.convert_kids_in(i, depth, in_progress, cache)).collect::<Result<_, _>>()?;
+                Object::Array(converted)
+            },
             Object::Ref(r) => match &*self.doc.get(*r) {
                 Object::Dict(d) if d.contains(b"S") => {
                     self.queue.push(*r);
                     k.clone()
                 }
                 array @ Object::Array(_) => {
-                    let converted = self.convert_kids(array, depth + 1)?;
-                    if converted == *array { k.clone() } else { converted }
+                    if let Some(done) = cache.get(r) {
+                        return Ok(done.clone());
+                    }
+                    if !in_progress.insert(*r) {
+                        // The array lists itself (directly or through a cycle): keep the reference.
+                        return Ok(k.clone());
+                    }
+                    let converted = self.convert_kids_in(array, depth + 1, in_progress, cache)?;
+                    in_progress.remove(r);
+                    let result = if converted == *array { k.clone() } else { converted };
+                    cache.insert(*r, result.clone());
+                    Ok(result)
                 }
                 _ => k.clone(),
             },
@@ -355,5 +389,52 @@ mod tests {
             doc("", &["<< /S /Document /K [4 0 R] >>", "<< /S /Table /K [5 0 R 5 0 R] >>", "<< /S /TR /K [6 0 R] >>", "<< /S /TD /K [5 0 R] >>"]);
         assert_eq!(layout_table_to_blocks(&mut d, r(4)), Ok(3));
         assert_eq!((ty(&d, 5), ty(&d, 6)), (b"Div".to_vec(), b"Div".to_vec()));
+    }
+
+    #[test]
+    fn an_array_of_children_that_lists_itself_ends() {
+        // 5: an array of children listing itself twice; the walk follows it once.
+        let mut d = doc("", &["<< /S /Document /K [4 0 R] >>", "<< /S /Table /K 5 0 R >>", "[5 0 R 5 0 R]"]);
+        assert_eq!(layout_table_to_blocks(&mut d, r(4)), Ok(1));
+        assert_eq!(ty(&d, 4), b"Div");
+        assert_eq!(dict(&d, 4).get(b"K"), Some(&Object::Ref(r(5))));
+    }
+
+    #[test]
+    fn a_chain_of_shared_arrays_ends() {
+        // 40 arrays, each listing the next one twice and the last one a cell: walking every
+        // listing would take 2^40 steps, walking each array once takes 40.
+        let mut objects: Vec<String> = vec!["<< /S /Document /K [4 0 R] >>".to_string(), "<< /S /Table /K 5 0 R >>".to_string()];
+        for n in 5..45 {
+            objects.push(format!("[{} 0 R {} 0 R]", n + 1, n + 1));
+        }
+        objects.push("<< /S /P /K 0 >>".to_string());
+        let mut d = doc("", &objects.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(layout_table_to_blocks(&mut d, r(4)), Ok(1));
+        assert_eq!(ty(&d, 4), b"Div");
+        assert_eq!(ty(&d, 45), b"P");
+    }
+
+    #[test]
+    fn a_shared_array_of_children_is_converted_once_and_used_twice() {
+        // 5: an array of direct cells, listed twice under the table; both places must hold the
+        // converted cell.
+        let mut d = doc(
+            "",
+            &[
+                "<< /S /Document /K [4 0 R] >>",
+                "<< /S /Table /K [5 0 R 5 0 R] >>",
+                "[ << /S /TD /K 0 >> ]",
+            ],
+        );
+        assert_eq!(layout_table_to_blocks(&mut d, r(4)), Ok(2));
+        let table = dict(&d, 4);
+        let Some(Object::Array(kids)) = table.get(b"K").cloned() else { panic!("table /K: {table:?}") };
+        assert_eq!(kids.len(), 2);
+        for (i, kid) in kids.iter().enumerate() {
+            let Object::Array(children) = kid.clone() else { panic!("entry {i}: expected Array, got {kid:?}") };
+            assert_eq!(children.len(), 1);
+            assert_eq!(children[0].as_dict().and_then(|c| c.name(b"S")), Some(&b"P"[..]), "entry {i}: {kid:?}");
+        }
     }
 }
